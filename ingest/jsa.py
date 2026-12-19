@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import json
 import re
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit
+from zipfile import BadZipFile, ZipFile
 
 import pandas as pd
 
@@ -17,6 +22,7 @@ from ingest.common import (
     find_links,
     month_end,
     require_columns,
+    sha256,
     utcnow,
     vintage_id,
 )
@@ -36,6 +42,78 @@ EXPOSURE_MEASURES = {
     "Augmentation exposure score": "jsa_genai_augmentation",
     "Automation exposure score": "jsa_genai_automation",
 }
+
+
+@dataclass(frozen=True)
+class WorkbookOverride:
+    """One explicitly selected publisher workbook; optional file is a local copy of that URL."""
+
+    url: str
+    expected_period: str
+    file: Path | None = None
+
+    def validate(self, source: str) -> None:
+        url = urlsplit(self.url)
+        patterns = {
+            "jsa_ivi": r"internet_vacancies_anzsco4_occupations_states_and_territories[^/]*\.xlsx",
+            "jsa_exposure": r"jsa_gen_ai_interactive_table_data_pack_\d{8}\.xlsx",
+        }
+        if (
+            source not in patterns
+            or url.scheme != "https"
+            or url.netloc not in {"www.jobsandskills.gov.au", "jobsandskills.gov.au"}
+            or url.query
+            or url.fragment
+            or not re.fullmatch(r"/sites/default/files/\d{4}-\d{2}/" + patterns[source], url.path)
+        ):
+            raise SourceFormatError(f"{source}: expected an official, direct JSA workbook URL")
+        try:
+            if source == "jsa_ivi" and re.fullmatch(r"\d{4}-\d{2}", self.expected_period):
+                dt.date.fromisoformat(f"{self.expected_period}-01")
+                return
+            if (
+                source == "jsa_exposure"
+                and dt.date.fromisoformat(self.expected_period).isoformat() == self.expected_period
+                and exposure_version_from_url(self.url)[1] == self.expected_period
+            ):
+                return
+        except ValueError:
+            pass
+        if source == "jsa_ivi":
+            raise SourceFormatError("JSA IVI: expected period must be YYYY-MM")
+        raise SourceFormatError("JSA exposure: expected YYYY-MM-DD must match the workbook's publication date")
+
+    def read(self, source: str, sess) -> bytes:
+        self.validate(source)
+        if self.file is not None:
+            try:
+                content = self.file.read_bytes()
+            except OSError as e:
+                raise SourceFormatError(f"{source}: unable to read the local workbook: {e.strerror}") from e
+        else:
+            # Do not forward a request to a new origin on a redirect.
+            response = sess.get(self.url, timeout=(15, 90), allow_redirects=False)
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise SourceFormatError(f"{source}: direct workbook returned HTTP {response.status_code}")
+            content = response.content
+        try:
+            with ZipFile(io.BytesIO(content)) as workbook:
+                if "xl/workbook.xml" not in workbook.namelist():
+                    raise SourceFormatError(f"{source}: input is not an XLSX workbook")
+        except BadZipFile as e:
+            raise SourceFormatError(f"{source}: input is not an XLSX workbook") from e
+        return content
+
+    def provenance(self, name: str, content: bytes, ingested_at: dt.datetime) -> tuple[str, bytes]:
+        record = {
+            "source_url": self.url,
+            "input_mode": "local_copy" if self.file is not None else "direct_download",
+            "expected_period": self.expected_period,
+            "ingested_at": ingested_at.isoformat(),
+            "workbook_sha256": sha256(content),
+        }
+        return f"{name}.source.json", (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
 
 
 def latest_ivi4_url(html: str) -> str:
@@ -159,17 +237,47 @@ def exposure_version_from_url(url: str) -> tuple[str, str | None]:
     return (f"jsa_genai_capacity_{m.group(1)}" if m else "jsa_genai_capacity_unknown"), date
 
 
-def collect_ivi(entries: list[dict], sess) -> SourceResult:
-    content = fetch(latest_ivi4_url(fetch(IVI_LANDING, sess).decode("utf-8", "replace")), sess)
+def collect_ivi(entries: list[dict], sess, *, workbook: WorkbookOverride | None = None) -> SourceResult:
+    if workbook is None:
+        content = fetch(latest_ivi4_url(fetch(IVI_LANDING, sess).decode("utf-8", "replace")), sess)
+    else:
+        content = workbook.read("jsa_ivi", sess)
+    ingested_at = utcnow()
     frames = []
     for state in sorted({e["source_key"]["state"] for e in entries}):
         codes = [e["source_key"]["anzsco_code"] for e in entries if e["source_key"]["state"] == state]
-        frames.append(ivi_to_observations(content, codes, state))
-    return SourceResult(finalise(pd.concat(frames, ignore_index=True)), [("ivi_anzsco4.xlsx", content)])
+        frames.append(ivi_to_observations(content, codes, state, retrieved_at=ingested_at))
+    table = finalise(pd.concat(frames, ignore_index=True))
+    raw = [("ivi_anzsco4.xlsx", content)]
+    if workbook is not None:
+        observed = table.loc[table["observation_status"] == "observed", "period_end"]
+        if (
+            table["period_end"].max().strftime("%Y-%m") != workbook.expected_period
+            or not observed.dt.strftime("%Y-%m").eq(workbook.expected_period).any()
+        ):
+            raise SourceFormatError(f"JSA IVI: workbook does not end with observed data for {workbook.expected_period}")
+        raw.append(workbook.provenance(raw[0][0], content, ingested_at))
+    return SourceResult(table, raw)
 
 
-def collect_exposure(entries: list[dict], sess) -> SourceResult:
-    url = latest_exposure_url(fetch(EXPOSURE_LANDING, sess).decode("utf-8", "replace"))
+def collect_exposure(entries: list[dict], sess, *, workbook: WorkbookOverride | None = None) -> SourceResult:
+    if workbook is None:
+        url = latest_exposure_url(fetch(EXPOSURE_LANDING, sess).decode("utf-8", "replace"))
+        content = fetch(url, sess)
+    else:
+        url = workbook.url
+        content = workbook.read("jsa_exposure", sess)
     version, published = exposure_version_from_url(url)
-    content = fetch(url, sess)
-    return SourceResult(parse_exposure(content, version, published), [("gen_ai_data_pack.xlsx", content)])
+    table = parse_exposure(content, version, published)
+    raw = [("gen_ai_data_pack.xlsx", content)]
+    if workbook is not None:
+        if (
+            table.groupby("exposure_measure")["score"]
+            .count()
+            .reindex(EXPOSURE_MEASURES.values(), fill_value=0)
+            .eq(0)
+            .any()
+        ):
+            raise SourceFormatError("JSA exposure: workbook has no scores for a required measure")
+        raw.append(workbook.provenance(raw[0][0], content, utcnow()))
+    return SourceResult(table, raw)
