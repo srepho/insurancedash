@@ -20,6 +20,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -262,12 +263,19 @@ def update_status(
 # --- orchestration ---------------------------------------------------------------------
 
 
-def run_source(source: str, reg: Registry, paths: Paths, sess: requests.Session) -> tuple[str, str | None, bool]:
+def run_source(
+    source: str,
+    reg: Registry,
+    paths: Paths,
+    sess: requests.Session,
+    *,
+    collector: Callable[[list[dict], requests.Session], SourceResult] | None = None,
+) -> tuple[str, str | None, bool]:
     """Returns (status, message, data_changed)."""
     entries = reg.for_source(source)
     table = reg.sources[source]["table"]
     try:
-        result = COLLECTORS[source](entries, sess)
+        result = (collector or COLLECTORS[source])(entries, sess)
     except requests.RequestException as e:
         return "fetch_failed", f"{type(e).__name__}: {str(e)[:300]}", False
     except (SourceFormatError, ValueError, KeyError) as e:
@@ -298,9 +306,18 @@ def run_source(source: str, reg: Registry, paths: Paths, sess: requests.Session)
 
 
 def run(
-    only: list[str] | None = None, paths: Paths | None = None, reg: Registry | None = None, today: date | None = None
+    only: list[str] | None = None,
+    paths: Paths | None = None,
+    reg: Registry | None = None,
+    today: date | None = None,
+    *,
+    jsa_workbook: jsa.WorkbookOverride | None = None,
 ) -> dict[str, Any]:
     paths = paths or Paths(DATA)
+    if jsa_workbook is not None:
+        if only not in (["jsa_ivi"], ["jsa_exposure"]):
+            raise ValueError("JSA workbook override requires exactly one JSA source")
+        jsa_workbook.validate(only[0])
     reg = reg or load()
     today = today or utcnow().date()
     prev = json.loads(paths.status.read_text()) if paths.status.exists() else {}
@@ -312,7 +329,8 @@ def run(
             continue
         log.info("checking %s at %s", source, utcnow().isoformat())  # last_checked -> logs only
         try:
-            status, message, changed = run_source(source, reg, paths, sess)
+            collector = partial(COLLECTORS[source], workbook=jsa_workbook) if jsa_workbook is not None else None
+            status, message, changed = run_source(source, reg, paths, sess, collector=collector)
         except Exception as e:  # isolation: one broken source never blocks the others
             log.exception("%s crashed", source)
             status, message, changed = "validation_failed", f"{type(e).__name__}: {str(e)[:300]}", False
@@ -344,7 +362,24 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--only", nargs="*", help="run only these sources")
     ap.add_argument("--check-publishable", action="store_true", help="exit 2 if a required source blocks publishing")
+    ap.add_argument("--jsa-workbook-url", help="explicit official JSA workbook URL, bypassing landing-page discovery")
+    ap.add_argument("--jsa-workbook-file", type=Path, help="optional downloaded copy of --jsa-workbook-url")
+    ap.add_argument("--jsa-expected-period", help="IVI reference month YYYY-MM or exposure workbook date YYYY-MM-DD")
     args = ap.parse_args(argv)
+    workbook = None
+    if any(x is not None for x in (args.jsa_workbook_url, args.jsa_workbook_file, args.jsa_expected_period)):
+        if (
+            args.check_publishable
+            or args.only not in (["jsa_ivi"], ["jsa_exposure"])
+            or not args.jsa_workbook_url
+            or not args.jsa_expected_period
+        ):
+            ap.error("JSA override requires one --only JSA source, --jsa-workbook-url and --jsa-expected-period")
+        workbook = jsa.WorkbookOverride(args.jsa_workbook_url, args.jsa_expected_period, args.jsa_workbook_file)
+        try:
+            workbook.validate(args.only[0])
+        except ValueError as e:
+            ap.error(str(e))
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     reg = load()
     if args.check_publishable:
@@ -355,7 +390,9 @@ def main(argv: list[str] | None = None) -> int:
             log.error("publication blocked by required sources: %s", bad)
             return 2
         return 0
-    run(args.only, reg=reg)
+    result = run(args.only, reg=reg, jsa_workbook=workbook)
+    if workbook is not None and result["sources"][args.only[0]]["status"] in ("fetch_failed", "validation_failed"):
+        return 1
     return 0
 
 
